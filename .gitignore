@@ -1,0 +1,3 @@
+build/
+# local reference copies of the Linux and OSS drivers (not redistributed here)
+reference/

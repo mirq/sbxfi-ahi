@@ -1,0 +1,89 @@
+xfprobe 0.1 - Sound Blaster X-Fi (SB0460 / EMU20K1) test for openpci
+===================================================================
+
+Thank you for testing!  This program does NOT play music yet.  It checks,
+step by step, how the X-Fi card behaves on an Amiga PCI bridge, so that
+the real AHI driver can be written without having the card here.
+
+Everything it finds goes into a log file.  Please send that file back.
+
+
+Requirements
+------------
+- AmigaOS 3.x, 68020 or better (68060 recommended)
+- openpci.library in LIBS: (OpenPCI 2.x on Prometheus, or the new
+  openpci.library 3.x/40.x on Mediator etc.)
+- Prometheus: Prometheus.card with a DMA area (DMASIZE tooltype), or
+  prometheus.library v2+
+- new openpci + Picasso96: GRANTDIRECTACCESS=Yes in the graphics card's
+  monitor icon (otherwise there is no DMA memory)
+- the card needs 20 KB of PCI DMA memory
+
+
+How to run
+----------
+1. Copy the "xfprobe" drawer to a HARD DISK partition (not RAM: - the
+   log must survive a crash or reset).
+2. Close other programs.  Do not run any AHI/audio program on the card.
+3. Open a Shell, go to the drawer and start:
+
+       cd Work:xfprobe
+       xfprobe
+
+   It takes about 10 seconds.  The outputs stay muted.
+4. Send back the file  xfprobe.log  from the same drawer.
+
+Optional second run, only if the first one ended with stage 8 OK:
+connect speakers or headphones to the green line out and run
+
+       xfprobe TONE LOG=xfprobe-tone.log
+
+You should hear about 2 seconds of a ~1 kHz tone on the LEFT side, then
+about 2 seconds of a higher ~2 kHz tone on the RIGHT side (quiet level).
+Please tell us what you heard (left/right, clean, noise, clicks, nothing).
+
+
+If the machine freezes
+----------------------
+That is useful information too!  Reset, and send the xfprobe.log anyway -
+it is written to disk before every risky step, so the last lines show
+where it stopped.  Then you can try once more with
+
+       xfprobe NOIRQ LOG=xfprobe-noirq.log
+
+which skips the interrupt test.  Ctrl-C stops the probe at any time
+between steps.
+
+
+Options
+-------
+  LEVEL=n     stop after stage n (0-9)
+  LOG=file    log file (default: xfprobe.log next to the program)
+  DMA=AUTO|OPENPCI|PROMETHEUS   choose the DMA memory source
+  NOIRQ       skip the interrupt test
+  TONE        play the audible test tone at the end (stage 9)
+  FORCE       try other X-Fi models than SB046x (subsystem 1102:0021)
+
+
+What it does
+------------
+  0  environment (CPU, memory, libraries)
+  1  finds the card on the PCI bus, dumps its PCI configuration
+  2  reads chip registers, stops anything left running
+  3  allocates and checks PCI DMA memory
+  4  chip init: PLL, auto-init, page table, audio interfaces
+  5  interrupts: one forced interrupt and the interval timer
+  6  codecs: DAC and ADC set up over I2C (outputs stay muted)
+  7  the card reads a buffer from memory, then writes one
+  8  internal digital loopback: sound is played and recorded back
+     inside the chip, and the recording is compared with what was sent
+  9  (TONE only) audible test tone
+
+Safety: the card is only allowed to access the program's own 20 KB of
+DMA memory.  Every unused entry of its page table points at a scratch
+page, and the probe checks after every step that nothing else was
+written; if anything is wrong it stops all DMA immediately.
+
+
+License: GPL-2.0.  Chip programming is derived from the Linux ALSA driver
+sound/pci/ctxfi (Creative Technology Ltd).
