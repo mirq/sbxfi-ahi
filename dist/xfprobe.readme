@@ -43,6 +43,19 @@ about 2 seconds of a higher ~2 kHz tone on the RIGHT side (quiet level).
 Please tell us what you heard (left/right, clean, noise, clicks, nothing).
 
 
+If the summary says "card writes: disabled"
+------------------------------------------
+On a Prometheus with its DMA area, the card may write into memory right
+away (the same path is proven with the Audigy SE driver).  On other
+setups (Mediator, new openpci.library) the first run only lets the card
+READ memory.  If that run ends with stage 7 "READ-ONLY OK", please run
+it once more with
+
+       xfprobe WRITE LOG=xfprobe-write.log
+
+and send both logs.
+
+
 If the machine freezes
 ----------------------
 That is useful information too!  Reset, and send the xfprobe.log anyway -
@@ -63,6 +76,8 @@ Options
   NOIRQ       skip the interrupt test
   TONE        play the audible test tone at the end (stage 9)
   FORCE       try other X-Fi models than SB046x (subsystem 1102:0021)
+  WRITE       allow the card to write into memory (stages 7b and 8) on a
+              bridge/DMA setup that has not been proven yet (see below)
 
 
 What it does

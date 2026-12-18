@@ -13,7 +13,7 @@
  *   4 chip init            9 audible test tone (only with TONE)
  *
  * Usage: xfprobe [LEVEL=n] [LOG=file] [DMA=AUTO|OPENPCI|PROMETHEUS]
- *                [NOIRQ] [TONE] [FORCE]
+ *                [NOIRQ] [TONE] [FORCE] [WRITE]
  *
  * DMA safety: bus mastering is enabled only after the page table is in
  * place, every page table entry not in use points at a scratch page, and
@@ -81,12 +81,20 @@ static void Log(const char *fmt, ...)
  * all buffers to disk, then reopen for appending. */
 static BOOL log_checkpoint(void)
 {
+    static BOOL flush_warned;
+
     if (!logfh)
         return FALSE;
-    Close(logfh);
+    if (!Close(logfh))
+        log_lost = TRUE;
     logfh = 0;
-    if (logport)
-        DoPkt(logport, ACTION_FLUSH, 0, 0, 0, 0, 0);
+    /* some file systems do not implement ACTION_FLUSH; Close() already
+     * committed the data to the handler, so only warn about it */
+    if (logport && !DoPkt(logport, ACTION_FLUSH, 0, 0, 0, 0, 0) && !flush_warned)
+    {
+        flush_warned = TRUE;
+        Printf("xfprobe: note: file system ignores ACTION_FLUSH\n");
+    }
     logfh = Open(logname, MODE_READWRITE);
     if (!logfh || Seek(logfh, 0, OFFSET_END) < 0)
         log_lost = TRUE;
@@ -190,6 +198,11 @@ static struct XfiHw hw;
 static int fails;
 static BOOL chip_touched;   /* chip registers were written */
 static BOOL dma_broken;     /* a guard failed: no more DMA at all */
+static BOOL write_switch;   /* WRITE given on the command line */
+/* Card writes into memory (stages 7b, 8) only on the DMA path proven by
+ * ca0106-ahi (Prometheus DMA arena) or when the user asks for it. */
+static BOOL writes_allowed;
+static const char *f_write_gate = "not decided";
 
 #define NSTAGES 10
 static const char *stage_name[NSTAGES] =
@@ -706,11 +719,11 @@ static void rec_unmap(void)
 
 static ULONG rec_sa;
 
-/* Linux atc_pcm_capture_start: disable, program RUN, synchronous enable */
-static void rec_start(ULONG va_page)
+/* Linux atc_pcm_capture_start: disable, program RUN, synchronous enable.
+ * Returns FALSE (capture SRC stopped) if the sync enable did not happen. */
+static BOOL rec_start(ULONG va_page)
 {
     struct XfiSrcCfg c;
-    BOOL sync;
 
     xfi_src_enable(&hw, SRC_REC, FALSE);
     src_default(SRC_REC, TRUE);
@@ -726,9 +739,15 @@ static void rec_start(ULONG va_page)
     c.ca = rec_sa;
     c.pitch = PITCH_1;
     xfi_src_write(&hw, SRC_REC, &c);
-    sync = xfi_src_enable_sync(&hw, SRC_REC);
-    if (!sync)
-        Log("     SRCENBSTAT stayed busy (%lu polls)\n", hw.last_poll);
+    if (!xfi_src_enable_sync(&hw, SRC_REC))
+    {
+        xfi_src_stop(&hw, SRC_REC);
+        Log("     SRCENBSTAT stayed busy (%lu polls): capture not started\n",
+            hw.last_poll);
+        fails++;
+        return FALSE;
+    }
+    return TRUE;
 }
 
 static void rec_stop(void)
@@ -755,19 +774,25 @@ static void dump_src(ULONG idx)
  */
 struct CaStats
 {
-    ULONG rate, lo, hi, outside, samples, dropped, max_gap_us;
+    ULONG rate, lo, hi, outside, samples, dropped, max_gap_us, acc_us;
 };
 
+#define MIN_ACC_US  100000UL    /* a rate needs >= 100 ms of samples */
+
+/* expected bytes/s; a delta above 2x that over the interval is impossible */
 static void measure_ca(ULONG idx, ULONG sa, ULONG ms, ULONG max_gap_us,
-                       struct CaStats *st)
+                       ULONG expect, struct CaStats *st)
 {
     unsigned long long t0, tp, t;
-    ULONG prev, ca, total = 0, acc_us = 0, gap, el;
+    ULONG ca, pos, ppos, total = 0, gap, el, d, maxd;
     ULONG lim = sa + XFI_PAGE + 0x200;
+    BOOL pvalid;
 
     memset(st, 0, sizeof(*st));
     st->lo = 0xffffffffUL;
-    prev = xfi_src_ca(&hw, idx);
+    ca = xfi_src_ca(&hw, idx);
+    pvalid = ca >= sa && ca <= lim;
+    ppos = (ca - sa) % XFI_PAGE;
     t0 = tp = now_ticks();
     do
     {
@@ -782,29 +807,45 @@ static void measure_ca(ULONG idx, ULONG sa, ULONG ms, ULONG max_gap_us,
         if (ca < st->lo) st->lo = ca;
         if (ca > st->hi) st->hi = ca;
         if (ca < sa || ca > lim)
-            st->outside++;
-        else if (prev >= sa && prev <= lim)
         {
-            if (gap > max_gap_us)
+            st->outside++;
+            pvalid = FALSE;
+        }
+        else
+        {
+            /* offsets within the loop: no underflow across the wrap */
+            pos = (ca - sa) % XFI_PAGE;
+            d = (pos + XFI_PAGE - ppos) % XFI_PAGE;
+            maxd = (ULONG)((unsigned long long)expect * 2 * gap / 1000000ULL);
+            if (!pvalid || gap > max_gap_us || d > maxd)
                 st->dropped++;
             else
             {
-                total += ca >= prev ? ca - prev : ca + XFI_PAGE - prev;
-                acc_us += gap;
+                total += d;
+                st->acc_us += gap;
             }
+            ppos = pos;
+            pvalid = TRUE;
         }
-        prev = ca;
         el = ticks_to_us(t - t0);
     } while (el < ms * 1000 && !check_abort());
-    st->rate = acc_us ? (ULONG)((unsigned long long)total * 1000000ULL / acc_us) : 0;
+    st->rate = st->acc_us >= MIN_ACC_US ?
+               (ULONG)((unsigned long long)total * 1000000ULL / st->acc_us) : 0;
+}
+
+/* one predicate for every rate check: right rate, never outside, enough data */
+static BOOL ca_ok(const struct CaStats *st, ULONG expect)
+{
+    return st->outside == 0 && st->acc_us >= MIN_ACC_US &&
+           st->rate > expect - expect / 10 && st->rate < expect + expect / 10;
 }
 
 static void log_ca(const char *label, const struct CaStats *st, ULONG sa)
 {
-    Log("  %s: %lu bytes/s, CA %08lx..%08lx (window %08lx..%08lx), "
+    Log("  %s: %lu bytes/s over %lu us, CA %08lx..%08lx (window %08lx..%08lx), "
         "%lu/%lu outside, %lu dropped, max gap %lu us\n", label, st->rate,
-        st->lo, st->hi, sa, sa + XFI_PAGE + 0x200, st->outside, st->samples,
-        st->dropped, st->max_gap_us);
+        st->acc_us, st->lo, st->hi, sa, sa + XFI_PAGE + 0x200, st->outside,
+        st->samples, st->dropped, st->max_gap_us);
 }
 
 /* ---------------------------------------------------------------------- */
@@ -848,6 +889,8 @@ static void list_pci(void)
         Log("   (wildcard search not supported by this openpci.library)\n");
 }
 
+static BOOL prometheus_seen;
+
 static void stage0(void)
 {
     struct Library *prm;
@@ -867,6 +910,7 @@ static void stage0(void)
     if (prm)
     {
         Log("  prometheus.library %u.%u present\n", prm->lib_Version, prm->lib_Revision);
+        prometheus_seen = TRUE;
         CloseLibrary(prm);
     }
     else
@@ -1043,6 +1087,20 @@ static BOOL stage3(ULONG dmaflags)
         return FALSE;
     }
     pt_reset();
+    if (hw.dma_kind == XFI_DMA_PROMETHEUS ||
+        (hw.dma_kind == XFI_DMA_OPENPCI2 && prometheus_seen))
+    {
+        writes_allowed = TRUE;
+        f_write_gate = "enabled (Prometheus DMA path, proven with CA0106)";
+    }
+    else if (write_switch)
+    {
+        writes_allowed = TRUE;
+        f_write_gate = "enabled by WRITE switch";
+    }
+    else
+        f_write_gate = "disabled (not a proven DMA path; run again with WRITE)";
+    Log("  card memory writes: %s\n", f_write_gate);
     stage_end(3, "OK");
     return TRUE;
 }
@@ -1142,8 +1200,18 @@ static void stage5(void)
     hw.irq_storm = 0;
     if (!risky("forced interrupt (GIE=FI, GIP=FI)"))
         goto out;
-    xfi_set_gie(&hw, FI_INT);
-    xfi_wr(&hw, GIP, FI_INT);
+    if (xfi_rd(&hw, GIP) & FI_INT)
+    {
+        Log("  5a: FI still pending after clearing; forced test not armed\n");
+        ok_fi = FALSE;
+        fails++;
+        goto timer;
+    }
+    Disable();          /* enable and trigger together: no stale FI first */
+    hw.gie = FI_INT;
+    xfi_wr_nl(&hw, GIE, FI_INT);
+    xfi_wr_nl(&hw, GIP, FI_INT);
+    Enable();
     delay_ms(50);
     xfi_set_gie(&hw, 0);
     f_fi = (int)irq_fi;
@@ -1154,6 +1222,7 @@ static void stage5(void)
     result("exactly one forced interrupt delivered", ok_fi);
     log_checkpoint();
 
+timer:
     /* 5b interval timer, re-armed in the handler */
     xfi_wr(&hw, GIP, 0xffffffffUL);
     irq_fi = irq_it = irq_bits = 0;
@@ -1236,7 +1305,7 @@ static void stage6(void)
 static BOOL stage7(void)
 {
     struct CaStats st;
-    ULONG a, b;
+    ULONG a, b, ptp, pth, trn, ptbad;
     BOOL ok_play, ok7;
     volatile ULONG *pt = (volatile ULONG *)page_cpu(PG_PT);
 
@@ -1247,16 +1316,41 @@ static BOOL stage7(void)
         stage_end(7, "SKIPPED");
         return FALSE;
     }
+
+    /* The whole page table is final before the card may master the bus:
+     * no entry is changed while DMA can run. */
     xfi_src_disable_all(&hw);
     pt_reset();
-    pte_set(VA_PLAY, PG_PLAY);
+    pte_set(VA_PLAY, PG_PLAY);          /* 2,3: play page */
     pte_set(VA_PLAY + 1, PG_PLAY);
+    pte_set(VA_ORDER, PG_RECA);         /* 4: page A, 5: page B (order test) */
+    pte_set(VA_ORDER + 1, PG_RECB);
+    pte_set(VA_REC, PG_RECA);           /* 6,7: page A (loopback) */
+    pte_set(VA_REC + 1, PG_RECA);
     fill_play_s16(PLAY_AMP, PLAY_AMP);
     page_fill(PG_RECA, REC_PAT);
     page_fill(PG_RECB, REC_PAT);
     cache_push(0, NPAGES);
     Log("  PTE[0..7] as stored: %08lx %08lx %08lx %08lx %08lx %08lx %08lx %08lx\n",
         pt[0], pt[1], pt[2], pt[3], pt[4], pt[5], pt[6], pt[7]);
+
+    ptbad = page_count_diff(PG_PT, pte_shadow);
+    ptp = xfi_rd(&hw, PTPALX);
+    pth = xfi_rd(&hw, PTPAHX);
+    trn = xfi_rd(&hw, TRNCTL);
+    Log("  before bus master: table mismatches %lu, PTPALX=%08lx PTPAHX=%08lx "
+        "TRNCTL=%08lx\n", ptbad, ptp, pth, trn);
+    if ((trn & 0xff) != TRNCTL_32BIT_4K)
+        Log("  note: TRNCTL does not read back %02lx (may be write-only)\n",
+            TRNCTL_32BIT_4K);
+    if (ptbad || ptp != page_phys(PG_PT) || pth != 0)
+    {
+        result("page table and transport registers verified", FALSE);
+        xfi_wr(&hw, TRNCTL, 0);
+        dma_broken = TRUE;
+        stage_end(7, "FAIL");
+        return FALSE;
+    }
     pci_status_clear();
 
     if (!risky("enable PCI bus mastering"))
@@ -1277,14 +1371,14 @@ static BOOL stage7(void)
     delay_ms(20);
     dump_src(SRC_PLAY);
     dump_src(SRC_PLAY2);
-    measure_ca(SRC_PLAY, play_sa, 500, 10000, &st);
+    measure_ca(SRC_PLAY, play_sa, 500, 10000, 192000, &st);
     f_play_rate = st.rate;
     log_ca("7a play CA", &st, play_sa);
     dump_src(SRC_PLAY);
     dump_src(SRC_PLAY2);
     Log("     SRCENB0=%08lx GIP=%08lx TRNIS=%08lx\n", xfi_rd(&hw, SRCENB),
         xfi_rd(&hw, GIP), xfi_rd(&hw, TRNIS));
-    ok_play = st.rate > 172000 && st.rate < 212000 && st.outside == 0;
+    ok_play = ca_ok(&st, 192000);
     result("play SRC loops over its page at 48 kHz S16 stereo", ok_play);
     if (!guards_ok("after 7a", PG_RECA) || !guards_ok("after 7a (B)", PG_RECB))
     {
@@ -1298,16 +1392,24 @@ static BOOL stage7(void)
         stage_end(7, "FAIL");
         return FALSE;
     }
+    if (!writes_allowed)
+    {
+        Log("  7b skipped: memory write tests are not enabled on this setup "
+            "(see readme, WRITE option)\n");
+        stage_end(7, "READ-ONLY OK");
+        return FALSE;
+    }
 
     /* 7b: capture write and PTE pair order */
-    pte_set(VA_ORDER, PG_RECA);
-    pte_set(VA_ORDER + 1, PG_RECB);
-    cache_push(PG_PT, 1);
     rec_map(SLOT_SRC(SRC_PLAY), SLOT_SRC(SRC_PLAY2));
     if (!risky("7b: start capture SRC (card writes memory)"))
         goto abort;
-    rec_start(VA_ORDER);
-    measure_ca(SRC_REC, rec_sa, 300, 10000, &st);
+    if (!rec_start(VA_ORDER))
+    {
+        stage_end(7, "FAIL");
+        return FALSE;
+    }
+    measure_ca(SRC_REC, rec_sa, 300, 10000, 192000, &st);
     f_rec_rate = st.rate;
     rec_stop();
     delay_ms(5);
@@ -1352,8 +1454,12 @@ static BOOL loop_run(const char *label, ULONG kl, ULONG kr, BOOL s16ref)
     cache_push(PG_RECA, 1);
     if (!risky(label))
         return FALSE;
-    rec_start(VA_REC);
-    measure_ca(SRC_REC, rec_sa, 150, 10000, &st);
+    if (!rec_start(VA_REC))
+    {
+        result(label, FALSE);
+        return FALSE;
+    }
+    measure_ca(SRC_REC, rec_sa, 200, 10000, 192000, &st);
     rec_stop();
     delay_ms(5);
     log_ca(label, &st, rec_sa);
@@ -1368,15 +1474,12 @@ static BOOL loop_run(const char *label, ULONG kl, ULONG kr, BOOL s16ref)
 static void stage8(void)
 {
     struct CaStats st;
-    BOOL any;
+    BOOL any, ok32;
 
     stage_begin(8);
-    page_fill(PG_RECB, REC_PAT);    /* unused now: must stay untouched */
-    pte_set(VA_ORDER, PG_SCRATCH);
-    pte_set(VA_ORDER + 1, PG_SCRATCH);
-    pte_set(VA_REC, PG_RECA);
-    pte_set(VA_REC + 1, PG_RECA);
-    cache_push(0, NPAGES);
+    /* page B stays mapped by PTE 5 but nothing may write it any more */
+    page_fill(PG_RECB, REC_PAT);
+    cache_push(PG_RECB, 1);
 
     /* 8a direct: play SRC slots -> capture SRC */
     rec_map(SLOT_SRC(SRC_PLAY), SLOT_SRC(SRC_PLAY2));
@@ -1404,7 +1507,8 @@ static void stage8(void)
     else if (any)
         f_route = "SRC slot direct";
 
-    /* 8d S32 playback (HiFi), different tone signature */
+    /* 8d S32 playback (HiFi), different tone signature.  Playback is left
+     * stopped afterwards; stage 9 restarts it if it runs. */
     if (any && !dma_broken && !check_abort())
     {
         if (f_loop_mix)
@@ -1418,21 +1522,16 @@ static void stage8(void)
         {
             play_start(SRC_SF_S32);
             delay_ms(20);
-            measure_ca(SRC_PLAY, play_sa, 200, 5000, &st);
+            measure_ca(SRC_PLAY, play_sa, 300, 5000, 384000, &st);
             f_play32_rate = st.rate;
             log_ca("8d play CA (S32)", &st, play_sa);
-            result("S32 play SRC runs at 384000 bytes/s",
-                   st.rate > 345000 && st.rate < 423000 && st.outside == 0);
+            ok32 = ca_ok(&st, 384000);
+            result("S32 play SRC runs at 384000 bytes/s", ok32);
             f_loop_s32 = loop_run("8d S32 playback -> S16 capture",
-                                  2 * K32_L, 2 * K32_R, FALSE) &&
-                         st.rate > 345000 && st.rate < 423000;
+                                  2 * K32_L, 2 * K32_R, FALSE) && ok32;
         }
-        play_stop();
-        delay_ms(5);
-        fill_play_s16(PLAY_AMP, PLAY_AMP);
-        if (!dma_broken)
-            play_start(SRC_SF_S16);
     }
+    play_stop();
     rec_unmap();
     if (aborted || log_lost)
         stage_end(8, "ABORTED");
@@ -1461,10 +1560,12 @@ static void stage9(void)
     xfi_daoimap_write(&hw, DAO_LINEO1_R, sr, DAO_LINEO1_L);
     xfi_daoimap_write(&hw, DAO_LINEO1_L, sl, DAO_LINEO1_R);
     fill_play_s16(PLAY_AMP / 2, 0);
-    if (!risky("unmute outputs: ~1 kHz tone LEFT for 2 s"))
+    if (!risky("restart S16 playback and unmute: ~1 kHz tone LEFT for 2 s"))
         goto out;
+    play_start(SRC_SF_S16);
     Log("  >>> listen now: ~1 kHz tone on the LEFT channel\n");
-    log_checkpoint();
+    if (!log_checkpoint() || check_abort())
+        goto out;
     xfi_output_mute(&hw, FALSE);
     delay_ms(2000);
     if (!check_abort())
@@ -1476,10 +1577,11 @@ static void stage9(void)
     }
 out:
     xfi_output_mute(&hw, TRUE);
+    play_stop();
     xfi_daoimap_clear(&hw);
     Log("  GPIO=%08lx I2SCTL=%08lx\n", xfi_rd(&hw, GPIO), xfi_rd(&hw, I2SCTL));
     Log("  please report: heard LEFT tone? heard higher RIGHT tone? clicks/noise?\n");
-    stage_end(9, aborted ? "ABORTED" : "DONE (result is what you heard)");
+    stage_end(9, (aborted || log_lost) ? "ABORTED" : "DONE (result is what you heard)");
 }
 
 /* ---------------------------------------------------------------------- */
@@ -1498,6 +1600,7 @@ static void summary(void)
     Log("  interrupts      : forced %d, timer %lu ticks/s\n", f_fi, f_timer_rate);
     Log("  play / rec rate : %lu / %lu bytes/s (expect 192000), S32 play %lu "
         "(expect 384000)\n", f_play_rate, f_rec_rate, f_play32_rate);
+    Log("  card writes     : %s\n", f_write_gate);
     Log("  PTE order       : %s\n", f_pte_order);
     Log("  DAC init        : %s\n", f_dac_ok ? "sent" : "no");
     Log("  loopback        : S16 direct %s, via amixer %s, S32 %s%s\n",
@@ -1514,13 +1617,13 @@ static void summary(void)
 
 int main(void)
 {
-    LONG args[6] = { 0, 0, 0, 0, 0, 0 };
+    LONG args[7] = { 0, 0, 0, 0, 0, 0, 0 };
     struct RDArgs *rda;
     ULONG level = 9, dmaflags = 0;
     BOOL noirq, tone_on, force;
     int rc = RETURN_OK;
 
-    rda = ReadArgs("LEVEL/N,LOG/K,DMA/K,NOIRQ/S,TONE/S,FORCE/S", args, NULL);
+    rda = ReadArgs("LEVEL/N,LOG/K,DMA/K,NOIRQ/S,TONE/S,FORCE/S,WRITE/S", args, NULL);
     if (!rda)
     {
         PrintFault(IoErr(), "xfprobe");
@@ -1543,6 +1646,7 @@ int main(void)
     noirq = args[3] != 0;
     tone_on = args[4] != 0;
     force = args[5] != 0;
+    write_switch = args[6] != 0;
 
     if (!timer_init())
     {
@@ -1564,8 +1668,8 @@ int main(void)
     hw.model = XFI_MODEL_UNKNOWN;
 
     Log("xfprobe %s - Sound Blaster X-Fi (EMU20K1) probe for openpci\n", VERSION_STR);
-    Log("args: LEVEL=%lu DMA=%s NOIRQ=%u TONE=%u FORCE=%u\n", level,
-        args[2] ? (char *)args[2] : "AUTO", noirq, tone_on, force);
+    Log("args: LEVEL=%lu DMA=%s NOIRQ=%u TONE=%u FORCE=%u WRITE=%u\n", level,
+        args[2] ? (char *)args[2] : "AUTO", noirq, tone_on, force, write_switch);
     if (!log_checkpoint())
         goto out;
 
@@ -1607,11 +1711,19 @@ out:
     if (hw.owned && chip_touched)
     {
         Log("\n  cleanup: stopping SRCs, timer, transport\n");
-        xfi_quiesce(&hw);
+        xfi_quiesce(&hw);           /* SRCs off, TRNCTL = 0 */
         rec_unmap();
         delay_ms(20);
-        xfi_wr(&hw, PTPALX, 0);
-        xfi_modify(&hw, PLLCTL, 0xf000UL, 0);  /* Linux hw_card_stop */
+        /* the table pointer and memory are released only once the card
+         * provably cannot master the bus any more */
+        if (xfi_bus_master(&hw, FALSE))
+        {
+            xfi_wr(&hw, PTPALX, 0);
+            xfi_modify(&hw, PLLCTL, 0xf000UL, 0);  /* Linux hw_card_stop */
+        }
+        else
+            Log("  !! bus master bit cannot be cleared: page table and DMA "
+                "memory are left in place (leaked)\n");
     }
     xfi_close(&hw);         /* irq server, bus master off, DMA memory, card */
     summary();

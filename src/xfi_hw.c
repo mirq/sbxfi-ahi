@@ -209,9 +209,14 @@ const char *xfi_open(struct XfiHw *hw, BOOL force)
     /* I/O decoding only: bus mastering stays off until the caller has a
      * valid page table (xfi_bus_master) */
     cmd = pci_read_config_word(PCI_COMMAND, hw->dev);
+    if (cmd == 0xffff)
+        return "PCI config space does not respond";
     hw->pci_cmd_orig = cmd;
     cmd = (cmd | PCI_COMMAND_IO) & ~PCI_COMMAND_MASTER;
     pci_write_config_word(PCI_COMMAND, cmd, hw->dev);
+    cmd = pci_read_config_word(PCI_COMMAND, hw->dev);
+    if (cmd == 0xffff || (cmd & PCI_COMMAND_MASTER) || !(cmd & PCI_COMMAND_IO))
+        return "cannot set PCI_COMMAND (I/O on, bus master off)";
     return NULL;
 }
 
@@ -219,6 +224,8 @@ BOOL xfi_bus_master(struct XfiHw *hw, BOOL on)
 {
     UWORD cmd = pci_read_config_word(PCI_COMMAND, hw->dev);
 
+    if (cmd == 0xffff)
+        return FALSE;
     if (on)
         cmd |= PCI_COMMAND_MASTER;
     else
@@ -227,6 +234,8 @@ BOOL xfi_bus_master(struct XfiHw *hw, BOOL on)
     if (on)
         pci_set_master(hw->dev);
     cmd = pci_read_config_word(PCI_COMMAND, hw->dev);
+    if (cmd == 0xffff)
+        return FALSE;
     return on ? (cmd & PCI_COMMAND_MASTER) != 0 : (cmd & PCI_COMMAND_MASTER) == 0;
 }
 
@@ -784,9 +793,11 @@ BOOL xfi_src_enable_sync(struct XfiHw *hw, ULONG idx)
         if (!(xfi_rd(hw, SRCENBSTAT) & 1))
             break;
     hw->last_poll = i;
+    if (i >= hw->poll_limit)
+        return FALSE;           /* nothing enabled */
     xfi_wr(hw, SRCENBS, 0xffffffffUL);
     xfi_src_enable(hw, idx, TRUE);
-    return i < hw->poll_limit;
+    return TRUE;
 }
 
 void xfi_src_disable_all(struct XfiHw *hw)

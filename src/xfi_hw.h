@@ -176,7 +176,7 @@ void  xfi_src_stop(struct XfiHw *hw, ULONG idx);  /* state OFF, BM off */
 ULONG xfi_src_ca(struct XfiHw *hw, ULONG idx);
 void  xfi_src_enable(struct XfiHw *hw, ULONG idx, BOOL on);
 /* Linux src_enable_s + commit: SRCENBS sync arm, then SRCENB bit.
- * Returns FALSE if SRCENBSTAT stayed busy (enable still done). */
+ * Returns FALSE, without enabling anything, if SRCENBSTAT stayed busy. */
 BOOL  xfi_src_enable_sync(struct XfiHw *hw, ULONG idx);
 void  xfi_src_disable_all(struct XfiHw *hw);
 void  xfi_amixer_set(struct XfiHw *hw, ULONG out_slot, ULONG in_slot, ULONG y);
