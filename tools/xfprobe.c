@@ -13,7 +13,7 @@
  *   4 chip init            9 audible test tone (only with TONE)
  *
  * Usage: xfprobe [LEVEL=n] [LOG=file] [DMA=AUTO|OPENPCI|PROMETHEUS]
- *                [NOIRQ] [TONE] [FORCE] [WRITE]
+ *                [NOIRQ] [TONE] [FORCE]
  *
  * DMA safety: bus mastering is enabled only after the page table is in
  * place, every page table entry not in use points at a scratch page, and
@@ -198,10 +198,10 @@ static struct XfiHw hw;
 static int fails;
 static BOOL chip_touched;   /* chip registers were written */
 static BOOL dma_broken;     /* a guard failed: no more DMA at all */
-static BOOL write_switch;   /* WRITE given on the command line */
-/* Card writes into memory (stages 7b, 8) only on the DMA path proven by
- * ca0106-ahi (Prometheus DMA arena) or when the user asks for it. */
-static BOOL writes_allowed;
+/* Card writes into memory (stages 7b, 8) are always allowed (project
+ * decision); the log records whether the DMA path is the one proven by
+ * ca0106-ahi (Prometheus DMA arena). */
+static BOOL writes_allowed = TRUE;
 static const char *f_write_gate = "not decided";
 
 #define NSTAGES 10
@@ -1089,17 +1089,9 @@ static BOOL stage3(ULONG dmaflags)
     pt_reset();
     if (hw.dma_kind == XFI_DMA_PROMETHEUS ||
         (hw.dma_kind == XFI_DMA_OPENPCI2 && prometheus_seen))
-    {
-        writes_allowed = TRUE;
         f_write_gate = "enabled (Prometheus DMA path, proven with CA0106)";
-    }
-    else if (write_switch)
-    {
-        writes_allowed = TRUE;
-        f_write_gate = "enabled by WRITE switch";
-    }
     else
-        f_write_gate = "disabled (not a proven DMA path; run again with WRITE)";
+        f_write_gate = "enabled (DMA path not proven before on this bridge)";
     Log("  card memory writes: %s\n", f_write_gate);
     stage_end(3, "OK");
     return TRUE;
@@ -1394,8 +1386,7 @@ static BOOL stage7(void)
     }
     if (!writes_allowed)
     {
-        Log("  7b skipped: memory write tests are not enabled on this setup "
-            "(see readme, WRITE option)\n");
+        Log("  7b skipped: memory write tests are disabled\n");
         stage_end(7, "READ-ONLY OK");
         return FALSE;
     }
@@ -1617,13 +1608,13 @@ static void summary(void)
 
 int main(void)
 {
-    LONG args[7] = { 0, 0, 0, 0, 0, 0, 0 };
+    LONG args[6] = { 0, 0, 0, 0, 0, 0 };
     struct RDArgs *rda;
     ULONG level = 9, dmaflags = 0;
     BOOL noirq, tone_on, force;
     int rc = RETURN_OK;
 
-    rda = ReadArgs("LEVEL/N,LOG/K,DMA/K,NOIRQ/S,TONE/S,FORCE/S,WRITE/S", args, NULL);
+    rda = ReadArgs("LEVEL/N,LOG/K,DMA/K,NOIRQ/S,TONE/S,FORCE/S", args, NULL);
     if (!rda)
     {
         PrintFault(IoErr(), "xfprobe");
@@ -1646,7 +1637,6 @@ int main(void)
     noirq = args[3] != 0;
     tone_on = args[4] != 0;
     force = args[5] != 0;
-    write_switch = args[6] != 0;
 
     if (!timer_init())
     {
@@ -1668,8 +1658,8 @@ int main(void)
     hw.model = XFI_MODEL_UNKNOWN;
 
     Log("xfprobe %s - Sound Blaster X-Fi (EMU20K1) probe for openpci\n", VERSION_STR);
-    Log("args: LEVEL=%lu DMA=%s NOIRQ=%u TONE=%u FORCE=%u WRITE=%u\n", level,
-        args[2] ? (char *)args[2] : "AUTO", noirq, tone_on, force, write_switch);
+    Log("args: LEVEL=%lu DMA=%s NOIRQ=%u TONE=%u FORCE=%u\n", level,
+        args[2] ? (char *)args[2] : "AUTO", noirq, tone_on, force);
     if (!log_checkpoint())
         goto out;
 
