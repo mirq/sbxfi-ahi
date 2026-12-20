@@ -1548,7 +1548,7 @@ static BOOL stage7(void)
             if (!risky("7b: start capture SRC (card writes memory)"))
                 goto abort;
             if (!rec_start(VA_ORDER))
-                break;
+                continue;           /* sync enable busy: try the next one */
             delay_ms(20);
             rec_dump_running();
             measure_ca(SRC_REC, rec_sa, 300, 10000, 192000, &st);

@@ -12,8 +12,22 @@ whose openpci, DMA memory and interrupt glue it reuses.
 
 | Part | State |
 | --- | --- |
-| `xfprobe` hardware probe | **ready for testing** (no card available to the developer) |
-| AHI driver | not started — waits for probe results |
+| `xfprobe` hardware probe | in use; SB0460 on Prometheus: chip init, interrupts, codec I2C and DMA playback fetch verified, capture under investigation |
+| `sbxfi.audio` AHI driver | **4.0, first test build**: playback only, front line out, 16 bit, 8–48 kHz (hardware SRC); no recording/HiFi/S/PDIF yet |
+
+## sbxfi.audio
+
+AHI sub-driver (`driver/`), built on the shared hardware layer `src/xfi_hw.c`.
+Playback runs one 4 KB DMA page (two halves of 512 frames) through the card's
+page table; the X-Fi interval timer polls the SRC position like Linux ctxfi
+and a software interrupt mixes the half just played.  Install:
+`sbxfi.audio` to `DEVS:AHI/`, `SBXFI` to `DEVS:AudioModes/`, then
+`AddAudioModes REFRESH`.  Test without changing AHI prefs with `xfahitest`.
+Tester instructions: [`dist/sbxfi.readme`](dist/sbxfi.readme).
+
+Build: `make` produces `build/xfprobe`, `build/xfahitest`,
+`build/sbxfi.audio` and `build/SBXFI` (needs the AHI 4.18 developer
+includes, `AHIINC=`, and vasm).
 
 ## xfprobe
 

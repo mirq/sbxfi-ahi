@@ -33,7 +33,8 @@ How to run
    It takes about 10 seconds.  The outputs stay muted.
 4. Send back the file  xfprobe.log  from the same drawer.
 
-Optional second run, only if the first one ended with stage 8 OK:
+Optional second run, if stage 7 says the play SRC loops OK (even when
+stage 7 FAILs on capture):
 connect speakers or headphones to the green line out and run
 
        xfprobe TONE LOG=xfprobe-tone.log

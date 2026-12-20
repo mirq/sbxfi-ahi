@@ -1,0 +1,53 @@
+sbxfi.audio 0.1 - AHI driver for the Sound Blaster X-Fi (SB0460 / EMU20K1)
+==========================================================================
+
+FIRST TEST VERSION: playback only, front line out (green jack), 16 bit.
+No recording, no HiFi mode, no S/PDIF yet.
+
+Requirements
+------------
+- 68020 or better, AmigaOS 3.x, AHI 4.x
+- openpci.library (OpenPCI 2.x or 3.x/40.x) and a PCI bridge
+  (tested with Prometheus)
+- 12 KB of PCI DMA memory (Prometheus: DMASIZE tooltype; new
+  openpci + P96: GRANTDIRECTACCESS=Yes)
+- an X-Fi SB046x board (XtremeMusic, Platinum, Fatal1ty, PCI subsystem
+  1102:0021)
+
+Install
+-------
+    copy sbxfi.audio DEVS:AHI/
+    copy SBXFI DEVS:AudioModes/
+    AddAudioModes REFRESH
+
+Then pick "SBXFI: 16 bit stereo++" in the AHI preferences (unit 0 or
+Music unit), or test without touching your prefs first:
+
+    xfahitest                       1 kHz for 3 s, centre
+    xfahitest PAN=L                 left only
+    xfahitest PAN=R FREQ=2000       right only, 2 kHz
+    xfahitest MIXFREQ=44100         card resamples 44.1 kHz in hardware
+    xfahitest MIXFREQ=22050
+    xfahitest MODE=$00200002        the mode without panning
+
+xfahitest prints how often the AHI player hook ran; about 50 calls per
+second mean the card plays at the right speed.
+
+Supported mixing rates: 8000, 11025, 16000, 22050, 32000, 44100 and
+48000 Hz; the X-Fi converts all of them to its 48 kHz output.
+
+Please report
+-------------
+- did you hear the tone, on the right side, without clicks or crackle?
+- the full output of each xfahitest run
+- whether 44100 and 22050 sound clean (same pitch as 48000)
+- a few minutes of music with a player (e.g. a MOD or MP3 player
+  using AHI) - any dropouts?
+
+If something goes wrong, run xfprobe (from the xfprobe release) and send
+xfprobe.log as well.
+
+Audio mode IDs $00200001/$00200002 are provisional.
+
+License: GPL-2.0-or-later.  Chip programming follows the Linux ALSA
+ctxfi driver.
