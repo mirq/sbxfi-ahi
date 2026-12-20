@@ -635,12 +635,6 @@ void xfi_output_mute(struct XfiHw *hw, BOOL mute)
 
 static const UBYTE dac_reset_seq[] = { 0x01, 0x80, 0x02, 0x10 };
 static const UBYTE dac_48k_seq[] = { 0x06, 0x24, 0x09, 0x24, 0x0c, 0x24, 0x0f, 0x24 };
-static const UBYTE adc_linein_seq[] =
-{
-    0x0e, 0x08, 0x18, 0x0a, 0x28, 0x86,
-    0x2a, 0x02,                 /* input: line in */
-    0x1c, 0xcf, 0x1e, 0xcf      /* no boost */
-};
 
 /* Linux hw_reset_dac */
 static const char *xfi_reset_dac(struct XfiHw *hw)
@@ -710,16 +704,39 @@ const char *xfi_dac_init(struct XfiHw *hw, BOOL unmute)
 }
 
 /* Linux adc_init_SBx(ADC_LINEIN, mic20db = 0) */
-const char *xfi_adc_init_linein(struct XfiHw *hw)
+/* Linux adc_init_SBx (SB046x): ADC mux register 0x2a selects the analog
+ * input, 0x1c/0x1e are the left/right ADC gain (0xcf = 0 dB, 0.5 dB
+ * steps, as the WM8775 on the CA0106), GPIO8 = analog, GPIO7 = mic. */
+static const UBYTE adc_mux[XFI_ADC_INPUTS] =
+{
+    [XFI_ADC_MIC] = 0x01, [XFI_ADC_LINE] = 0x02,
+    [XFI_ADC_VIDEO] = 0x04, [XFI_ADC_AUX] = 0x08
+};
+
+static ULONG adc_gpio(ULONG gpio, UBYTE input)
+{
+    gpio = (gpio & 0xfe7f) | GPIO_ANALOG_IN;
+    if (input == XFI_ADC_MIC)
+        gpio |= 0x0080;             /* GPIO7: mic */
+    return gpio;
+}
+
+const char *xfi_adc_init(struct XfiHw *hw, UBYTE input, UBYTE gain_l, UBYTE gain_r)
 {
     ULONG gpio;
     BOOL ok;
 
+    if (input >= XFI_ADC_INPUTS)
+        return "bad ADC input";
     if (hw->model == XFI_MODEL_SB055X)
     {
+        /* Linux adc_input_select_SB055x also programs the codec over
+         * I2C, which is not ported: analog in only, no recording */
+        if (input != XFI_ADC_LINE)
+            return "SB055x: only line in is supported";
         gpio = xfi_rd(hw, GPIO) & 0xffff;
         xfi_wr(hw, GPIO, (gpio & 0xec73) | GPIO_ANALOG_IN);
-        return NULL;
+        return "SB055x: ADC codec setup not implemented";
     }
     if (hw->model == XFI_MODEL_SB073X || hw->model == XFI_MODEL_UAA)
         return "ADC init for SB073x/UAA (hendrix scheme) not implemented";
@@ -731,15 +748,73 @@ const char *xfi_adc_init_linein(struct XfiHw *hw)
         return "I2C never ready before ADC setup";
     }
     xfi_pci_wr(hw, XPCI_I2C_STATUS, 0x05);
-    ok = xfi_i2c_seq(hw, XFI_I2C_ADC, adc_linein_seq, sizeof(adc_linein_seq) / 2);
+    ok = xfi_i2c_write(hw, XFI_I2C_ADC, 0x0e, 0x08) &&
+         xfi_i2c_write(hw, XFI_I2C_ADC, 0x18, 0x0a) &&
+         xfi_i2c_write(hw, XFI_I2C_ADC, 0x28, 0x86) &&
+         xfi_i2c_write(hw, XFI_I2C_ADC, 0x2a, adc_mux[input]) &&
+         xfi_i2c_write(hw, XFI_I2C_ADC, 0x1c, gain_l) &&
+         xfi_i2c_write(hw, XFI_I2C_ADC, 0x1e, gain_r);
     if (ok && !(xfi_rd(hw, ID0) & 0x100))
         ok = xfi_i2c_write(hw, XFI_I2C_ADC, 0x16, 0x26);
+    if (ok)
+        ok = xfi_i2c_wait(hw);      /* last write completed */
     xfi_i2c_lock(hw);
     if (!ok)
         return "I2C ready poll timed out during ADC setup";
-    gpio = xfi_rd(hw, GPIO) & 0xffff;
-    xfi_wr(hw, GPIO, (gpio & 0xfe7f) | GPIO_ANALOG_IN);
+    xfi_wr(hw, GPIO, adc_gpio(xfi_rd(hw, GPIO) & 0xffff, input));
     return NULL;
+}
+
+/* Linux adc_input_select_SBx without the gain writes: mux + GPIO only */
+const char *xfi_adc_select(struct XfiHw *hw, UBYTE input)
+{
+    BOOL ok;
+
+    if (input >= XFI_ADC_INPUTS)
+        return "bad ADC input";
+    if (hw->model != XFI_MODEL_SB046X)
+        return "ADC input select not supported on this model";
+    if (xfi_i2c_unlock(hw) < 0)
+        return "I2C unlock failed";
+    if (!xfi_i2c_wait(hw))
+    {
+        xfi_i2c_lock(hw);
+        return "I2C never ready";
+    }
+    xfi_pci_wr(hw, XPCI_I2C_STATUS, 0x05);
+    ok = xfi_i2c_write(hw, XFI_I2C_ADC, 0x2a, adc_mux[input]) &&
+         xfi_i2c_wait(hw);
+    xfi_i2c_lock(hw);
+    if (!ok)
+        return "I2C ready poll timed out";
+    xfi_wr(hw, GPIO, adc_gpio(xfi_rd(hw, GPIO) & 0xffff, input));
+    return NULL;
+}
+
+const char *xfi_adc_set_gain(struct XfiHw *hw, UBYTE gain_l, UBYTE gain_r)
+{
+    BOOL ok;
+
+    if (hw->model != XFI_MODEL_SB046X)
+        return "ADC gain not supported on this model";
+    if (xfi_i2c_unlock(hw) < 0)
+        return "I2C unlock failed";
+    if (!xfi_i2c_wait(hw))
+    {
+        xfi_i2c_lock(hw);
+        return "I2C never ready";
+    }
+    xfi_pci_wr(hw, XPCI_I2C_STATUS, 0x05);
+    ok = xfi_i2c_write(hw, XFI_I2C_ADC, 0x1c, gain_l) &&
+         xfi_i2c_write(hw, XFI_I2C_ADC, 0x1e, gain_r) &&
+         xfi_i2c_wait(hw);          /* last write completed */
+    xfi_i2c_lock(hw);
+    return ok ? NULL : "I2C ready poll timed out";
+}
+
+const char *xfi_adc_init_linein(struct XfiHw *hw)
+{
+    return xfi_adc_init(hw, XFI_ADC_LINE, XFI_ADC_GAIN_0DB, XFI_ADC_GAIN_0DB);
 }
 
 /* ------------------------------------------------------------------------ */
@@ -816,6 +891,21 @@ BOOL xfi_src_enable_sync(struct XfiHw *hw, ULONG idx)
         return FALSE;           /* nothing enabled */
     xfi_wr(hw, SRCENBS, 0xffffffffUL);
     xfi_src_enable(hw, idx, TRUE);
+    return TRUE;
+}
+
+BOOL xfi_src_enable_mask_sync(struct XfiHw *hw, ULONG bank, ULONG mask)
+{
+    ULONG i;
+
+    for (i = 0; i < hw->poll_limit; i++)
+        if (!(xfi_rd(hw, SRCENBSTAT) & 1))
+            break;
+    hw->last_poll = i;
+    if (i >= hw->poll_limit)
+        return FALSE;
+    xfi_wr(hw, SRCENBS, 0xffffffffUL);
+    xfi_modify(hw, SRCENB + bank * 0x100, 0, mask);   /* one commit */
     return TRUE;
 }
 

@@ -13,7 +13,7 @@ whose openpci, DMA memory and interrupt glue it reuses.
 | Part | State |
 | --- | --- |
 | `xfprobe` hardware probe | in use; SB0460 on Prometheus: chip init, interrupts, codec I2C and DMA playback fetch verified, capture under investigation |
-| `sbxfi.audio` AHI driver | **4.0, first test build**: playback only, front line out, 16 bit, 8–48 kHz (hardware SRC); no recording/HiFi/S/PDIF yet |
+| `sbxfi.audio` AHI driver | **4.0 RC2**: playback on the front line out, 16 bit and HiFi (S32), 8–48 kHz (hardware SRC); full-duplex recording at 48 kHz from line/mic/aux/CD with input gain; no S/PDIF yet. Not yet confirmed on hardware |
 
 ## sbxfi.audio
 

@@ -1,15 +1,19 @@
-sbxfi.audio 0.1 - AHI driver for the Sound Blaster X-Fi (SB0460 / EMU20K1)
+sbxfi.audio 4.0 - AHI driver for the Sound Blaster X-Fi (SB0460 / EMU20K1)
 ==========================================================================
 
-FIRST TEST VERSION: playback only, front line out (green jack), 16 bit.
-No recording, no HiFi mode, no S/PDIF yet.
+TEST VERSION (release candidate):
+- playback on the front line out (green jack), 16 bit and HiFi 24 bit
+  (the card plays 32 bit samples)
+- recording at 48 kHz from Line in, Mic, Aux (internal) or
+  CD / Video (internal), full duplex, with input gain
+- no S/PDIF yet
 
 Requirements
 ------------
 - 68020 or better, AmigaOS 3.x, AHI 4.x
 - openpci.library (OpenPCI 2.x or 3.x/40.x) and a PCI bridge
   (tested with Prometheus)
-- 12 KB of PCI DMA memory (Prometheus: DMASIZE tooltype; new
+- 24 KB of PCI DMA memory (Prometheus: DMASIZE tooltype; new
   openpci + P96: GRANTDIRECTACCESS=Yes)
 - an X-Fi SB046x board (XtremeMusic, Platinum, Fatal1ty, PCI subsystem
   1102:0021)
@@ -20,34 +24,58 @@ Install
     copy SBXFI DEVS:AudioModes/
     AddAudioModes REFRESH
 
-Then pick "SBXFI: 16 bit stereo++" in the AHI preferences (unit 0 or
-Music unit), or test without touching your prefs first:
+Modes:
+    $00200001  SBXFI: 16 bit stereo++
+    $00200002  SBXFI: 16 bit stereo
+    $00200003  SBXFI: HiFi 24 bit stereo++
+    $00200004  SBXFI: HiFi 24 bit stereo
 
+Pick one in the AHI preferences (unit 0 or Music unit), or test without
+touching your prefs first:
+
+Playback
     xfahitest                       1 kHz for 3 s, centre
     xfahitest PAN=L                 left only
     xfahitest PAN=R FREQ=2000       right only, 2 kHz
     xfahitest MIXFREQ=44100         card resamples 44.1 kHz in hardware
     xfahitest MIXFREQ=22050
+    xfahitest MODE=$00200003        HiFi mode
     xfahitest MODE=$00200002        the mode without panning
 
 xfahitest prints how often the AHI player hook ran; about 50 calls per
 second mean the card plays at the right speed.
 
+Recording (plays the tone at the same time)
+    xfahitest REC SECS=5                      line in
+    xfahitest REC INPUT=1                     mic
+    xfahitest REC INPUT=2                     aux (internal header)
+    xfahitest REC INPUT=3                     CD / video (internal header)
+    xfahitest REC SECS=5 TO=RAM:rec.raw       also save the recording
+
+With a cable from the green line out to the blue line in, the line in
+test should report "left frequency ~1000 Hz" and peaks well above 0.
+Without a cable, play music into the input you test.  The saved file is
+raw 16 bit signed big endian stereo at 48000 Hz (load it as RAW in a
+sample editor).
+
 Supported mixing rates: 8000, 11025, 16000, 22050, 32000, 44100 and
 48000 Hz; the X-Fi converts all of them to its 48 kHz output.
+Recording works at 48000 Hz only in this version.
 
 Please report
 -------------
 - did you hear the tone, on the right side, without clicks or crackle?
 - the full output of each xfahitest run
 - whether 44100 and 22050 sound clean (same pitch as 48000)
+- whether the HiFi mode sounds the same as the 16 bit mode
+- the recording results: frames, peaks, frequency for each input
 - a few minutes of music with a player (e.g. a MOD or MP3 player
   using AHI) - any dropouts?
 
 If something goes wrong, run xfprobe (from the xfprobe release) and send
 xfprobe.log as well.
 
-Audio mode IDs $00200001/$00200002 are provisional.
+Audio mode IDs $00200001-$00200004 are provisional.
 
 License: GPL-2.0-or-later.  Chip programming follows the Linux ALSA
 ctxfi driver.

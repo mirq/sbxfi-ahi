@@ -161,6 +161,7 @@
 /* Audio ring slot of a resource: (index << 4) + offset */
 #define SLOT_SRC(i)         (((ULONG)(i) << 4) + 0x1)
 #define SLOT_AMIXER(i)      (((ULONG)(i) << 4) + 0x4)
+#define BLANK_SLOT          4094        /* Linux ctamixer.c: no input */
 #define SLOT_SUM(i)         (((ULONG)(i) << 4) + 0xc)
 #define PARAM_PITCH_SLOT(i) ((((ULONG)(i) << 4) + 6 + 4096 - 0x60) % 4096)
 
@@ -170,6 +171,13 @@
 #define AIM_ARC_MASK        0x00000fffUL
 #define AIM_NXT_SHIFT       16          /* 7 bits */
 #define I2SCTL              0x1C5420
+#define SRTICTL             0x1C54F0    /* I2S input sample rate tracker */
+#define SRTCTL_SRCR_SHIFT   0           /* right SRC index */
+#define SRTCTL_SRCL_SHIFT   8           /* left SRC index */
+#define SRTCTL_EC           0x40000000UL
+#define SRTCTL_ET           0x80000000UL
+#define DAI_LINEIM_SLOT_L   0x1B5       /* Linux idx_20k1[LINEIM] ring slots */
+#define DAI_LINEIM_SLOT_R   0x1BD
 #define SPOCTL              0x1C5480
 #define SPICTL              0x1C5484
 

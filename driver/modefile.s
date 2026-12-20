@@ -47,4 +47,6 @@ start:
 
         mode    $00200001,TRUE,FALSE,"SBXFI: 16 bit stereo++"
         mode    $00200002,FALSE,FALSE,"SBXFI: 16 bit stereo"
+        mode    $00200003,TRUE,TRUE,"SBXFI: HiFi 24 bit stereo++"
+        mode    $00200004,FALSE,TRUE,"SBXFI: HiFi 24 bit stereo"
 formend:

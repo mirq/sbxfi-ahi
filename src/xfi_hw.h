@@ -161,6 +161,16 @@ void        xfi_i2c_lock(struct XfiHw *hw);
 BOOL        xfi_i2c_wait(struct XfiHw *hw);
 BOOL        xfi_i2c_write(struct XfiHw *hw, ULONG dev, ULONG reg, ULONG data);
 const char *xfi_dac_init(struct XfiHw *hw, BOOL unmute);
+/* ADC inputs (Linux enum ADCSRC order; mux 0x2a = 1 << input) */
+#define XFI_ADC_MIC         0
+#define XFI_ADC_LINE        1
+#define XFI_ADC_VIDEO       2   /* internal header ("Video"/CD in Linux) */
+#define XFI_ADC_AUX         3   /* internal AUX header */
+#define XFI_ADC_INPUTS      4
+#define XFI_ADC_GAIN_0DB    0xcf    /* 0.5 dB steps, 0x01 -103 dB, 0xff +24 dB */
+const char *xfi_adc_init(struct XfiHw *hw, UBYTE input, UBYTE gain_l, UBYTE gain_r);
+const char *xfi_adc_select(struct XfiHw *hw, UBYTE input);
+const char *xfi_adc_set_gain(struct XfiHw *hw, UBYTE gain_l, UBYTE gain_r);
 const char *xfi_adc_init_linein(struct XfiHw *hw);
 void        xfi_output_mute(struct XfiHw *hw, BOOL mute);
 
@@ -181,6 +191,8 @@ void  xfi_src_enable(struct XfiHw *hw, ULONG idx, BOOL on);
 /* Linux src_enable_s + commit: SRCENBS sync arm, then SRCENB bit.
  * Returns FALSE, without enabling anything, if SRCENBSTAT stayed busy. */
 BOOL  xfi_src_enable_sync(struct XfiHw *hw, ULONG idx);
+/* as above for several SRCs of one bank (32 SRCs) in a single commit */
+BOOL  xfi_src_enable_mask_sync(struct XfiHw *hw, ULONG bank, ULONG mask);
 void  xfi_src_disable_all(struct XfiHw *hw);
 void  xfi_amixer_set(struct XfiHw *hw, ULONG out_slot, ULONG in_slot, ULONG y);
 void  xfi_srcimap_write(struct XfiHw *hw, ULONG addr, ULONG slot, ULONG next, ULONG user);
