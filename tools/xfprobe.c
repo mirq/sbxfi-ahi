@@ -41,7 +41,7 @@
 #include "xfi_regs.h"
 #include "xfi_hw.h"
 
-#define VERSION_STR "0.2"
+#define VERSION_STR "0.3"
 #define DATE_STR    "20.12.2026"
 static const char vers[] __attribute__((used)) =
     "$VER: xfprobe " VERSION_STR " (" DATE_STR ")";
@@ -219,6 +219,9 @@ static const char *f_pte_order = "not tested";
 static const char *f_route = "none";
 static int f_fi = -1;
 static BOOL fi_sets, fi_toggle, fi_tested, fi_stale;
+static int f_rec_mode = -1;             /* capture wiring that wrote */
+static const char *f_rec_how = "";
+static BOOL f_play_ok;
 static BOOL f_dac_ok, f_loop_s16, f_loop_mix, f_loop_s32, f_loop_ossamop;
 
 static void result(const char *what, BOOL ok)
@@ -642,7 +645,19 @@ static BOOL analyze(ULONG pg, ULONG kl, ULONG kr, BOOL s16ref, const char *label
 
 #define SRC_PLAY    0   /* interleaved master (L) */
 #define SRC_PLAY2   1   /* interleaved slave (R) */
-#define SRC_REC     2   /* memory write */
+#define SRC_REC     2   /* memory write (OSS mode: interleave master L) */
+#define SRC_REC2    3   /* OSS mode only: interleave slave R */
+
+/* Capture wiring.  xfprobe 0.2 fed one SRC straight from the play SRC
+ * slots through a 3-entry ring, and the SRC never ran.
+ *  REC_LINUX: ctatc.c - one MEMWR SRC, both channels map to it, ring
+ *             entries at addresses 0 and 1 only.
+ *  REC_OSS:   sbxfi_hwaccess.c SetupAndStartRecordSRC - two SRCs, master
+ *             with PM + ILSZ=1 and slave; ring L -> master, R -> slave
+ *             plus the 0x80 conjugate entries, ring address = SRC number. */
+#define REC_LINUX   0
+#define REC_OSS     1
+static int rec_mode = REC_LINUX;
 
 #define PITCH_1     0x01000000UL
 
@@ -702,47 +717,93 @@ static void play_stop(void)
     xfi_src_stop(&hw, SRC_PLAY2);
 }
 
-/* Capture input mapper ring: head (addr 0, slot 0) -> 1 -> 2 -> head.
- * Entries 1 and 2 feed SRC_REC from slot_l and slot_r (slot_l < slot_r). */
-static void rec_map(ULONG slot_l, ULONG slot_r)
-{
-    xfi_srcimap_write(&hw, 2, slot_r, 0, SRC_REC);
-    xfi_srcimap_write(&hw, 1, slot_l, 2, SRC_REC);
-    xfi_srcimap_write(&hw, 0, 0, 1, 0);
-}
-
 static void rec_unmap(void)
 {
-    xfi_srcimap_write(&hw, 0, 0, 0, 0);
-    xfi_srcimap_write(&hw, 1, 0, 0, 0);
-    xfi_srcimap_write(&hw, 2, 0, 0, 0);
+    static const UWORD used[] = { 1, 2, 3, 0x82, 0x83 };
+    ULONG i;
+
+    for (i = 0; i < sizeof(used) / sizeof(used[0]); i++)
+        xfi_srcimap_write(&hw, used[i], 0, 0, 0);
+    xfi_srcimap_write(&hw, 0, 0, 0, 0);     /* Linux init_imap */
+}
+
+/* slot_l < slot_r: the ring is kept in ascending slot order */
+static void rec_map(ULONG slot_l, ULONG slot_r)
+{
+    rec_unmap();
+    if (rec_mode == REC_LINUX)
+    {
+        /* input_mapper_add: the first entry replaces init_imap at 0 */
+        xfi_srcimap_write(&hw, 1, slot_r, 0, SRC_REC);
+        xfi_srcimap_write(&hw, 0, slot_l, 1, SRC_REC);
+    }
+    else
+    {
+        /* SetupRecordInputMapper with srcch = 2 */
+        xfi_srcimap_write(&hw, SRC_REC, slot_l, SRC_REC2, SRC_REC);
+        xfi_srcimap_write(&hw, SRC_REC2, slot_r, 0x80 + SRC_REC, SRC_REC2);
+        xfi_srcimap_write(&hw, 0x80 + SRC_REC, slot_l + 0x800,
+                          0x80 + SRC_REC2, 0x80 + SRC_REC);
+        xfi_srcimap_write(&hw, 0x80 + SRC_REC2, slot_r + 0x800, 0,
+                          0x80 + SRC_REC2);
+        xfi_srcimap_write(&hw, 0, 0, SRC_REC, 0);
+    }
+}
+
+static void log_imap(void)
+{
+    Log("     SRCIMAP 0:%08lx 1:%08lx 2:%08lx 3:%08lx 82:%08lx 83:%08lx\n",
+        xfi_rd(&hw, SRCIMAP), xfi_rd(&hw, SRCIMAP + 1 * SRC_STRIDE),
+        xfi_rd(&hw, SRCIMAP + 2 * SRC_STRIDE),
+        xfi_rd(&hw, SRCIMAP + 3 * SRC_STRIDE),
+        xfi_rd(&hw, SRCIMAP + 0x82 * SRC_STRIDE),
+        xfi_rd(&hw, SRCIMAP + 0x83 * SRC_STRIDE));
 }
 
 static ULONG rec_sa;
 
-/* Linux atc_pcm_capture_start: disable, program RUN, synchronous enable.
- * Returns FALSE (capture SRC stopped) if the sync enable did not happen. */
+/* Linux atc_pcm_capture_start / OSS SetupAndStartRecordSRC.
+ * Returns FALSE (capture SRCs stopped) if the sync enable did not happen. */
 static BOOL rec_start(ULONG va_page)
 {
     struct XfiSrcCfg c;
 
     xfi_src_enable(&hw, SRC_REC, FALSE);
+    xfi_src_enable(&hw, SRC_REC2, FALSE);
     src_default(SRC_REC, TRUE);
+    src_default(SRC_REC2, TRUE);
     memset(&c, 0, sizeof(c));
     rec_sa = va_page * XFI_PAGE;
     c.state = SRC_STATE_RUN;
     c.bm = TRUE;
     c.wr = TRUE;
     c.sf = SRC_SF_S16;
-    c.cisz = 0x80;
     c.sa = rec_sa;
     c.la = rec_sa + XFI_PAGE;
-    c.ca = rec_sa;
     c.pitch = PITCH_1;
-    xfi_src_write(&hw, SRC_REC, &c);
+    if (rec_mode == REC_LINUX)
+    {
+        c.cisz = 0x80;
+        c.ca = rec_sa;
+        xfi_src_write(&hw, SRC_REC, &c);
+    }
+    else
+    {
+        /* OSS: slave Ctl 0x24d CCR 0x80, master Ctl 0x64d|ILSZ CCR 0x100 */
+        c.ca = rec_sa + 0x80;
+        c.cisz = 0x80;
+        xfi_src_write(&hw, SRC_REC2, &c);
+        c.pm = TRUE;
+        c.ilsz = 1;
+        c.cisz = 0x100;
+        xfi_src_write(&hw, SRC_REC, &c);
+        xfi_src_enable(&hw, SRC_REC2, TRUE);
+    }
     if (!xfi_src_enable_sync(&hw, SRC_REC))
     {
         xfi_src_stop(&hw, SRC_REC);
+        xfi_src_stop(&hw, SRC_REC2);
+        xfi_src_enable(&hw, SRC_REC2, FALSE);
         Log("     SRCENBSTAT stayed busy (%lu polls): capture not started\n",
             hw.last_poll);
         fails++;
@@ -754,7 +815,22 @@ static BOOL rec_start(ULONG va_page)
 static void rec_stop(void)
 {
     xfi_src_stop(&hw, SRC_REC);
+    xfi_src_stop(&hw, SRC_REC2);
     xfi_src_enable(&hw, SRC_REC, FALSE);
+    xfi_src_enable(&hw, SRC_REC2, FALSE);
+}
+
+static void dump_src(ULONG idx);
+
+/* registers of the running capture, read before anything is stopped */
+static void rec_dump_running(void)
+{
+    dump_src(SRC_REC);
+    if (rec_mode == REC_OSS)
+        dump_src(SRC_REC2);
+    Log("     SRCENB0=%08lx SRCENBSTAT=%08lx SRCMCTL=%08lx\n",
+        xfi_rd(&hw, SRCENB), xfi_rd(&hw, SRCENBSTAT), xfi_rd(&hw, SRCMCTL));
+    log_imap();
 }
 
 static void dump_src(ULONG idx)
@@ -1426,7 +1502,7 @@ static BOOL stage7(void)
     dump_src(SRC_PLAY2);
     Log("     SRCENB0=%08lx GIP=%08lx TRNIS=%08lx\n", xfi_rd(&hw, SRCENB),
         xfi_rd(&hw, GIP), xfi_rd(&hw, TRNIS));
-    ok_play = ca_ok(&st, 192000);
+    ok_play = f_play_ok = ca_ok(&st, 192000);
     result("play SRC loops over its page at 48 kHz S16 stereo", ok_play);
     if (!guards_ok("after 7a", PG_RECA) || !guards_ok("after 7a (B)", PG_RECB))
     {
@@ -1447,25 +1523,57 @@ static BOOL stage7(void)
         return FALSE;
     }
 
-    /* 7b: capture write and PTE pair order */
-    rec_map(SLOT_SRC(SRC_PLAY), SLOT_SRC(SRC_PLAY2));
-    if (!risky("7b: start capture SRC (card writes memory)"))
-        goto abort;
-    if (!rec_start(VA_ORDER))
+    /* 7b: capture write and PTE pair order.  Try the capture wirings in
+     * turn (Linux first) until one writes; play SRC keeps running. */
     {
-        stage_end(7, "FAIL");
-        return FALSE;
+        static const struct { int mode; BOOL mix; } tries[] = {
+            { REC_LINUX, TRUE }, { REC_OSS, FALSE },
+            { REC_OSS, TRUE }, { REC_LINUX, FALSE }
+        };
+        ULONG t;
+
+        xfi_amixer_set(&hw, SLOT_AMIXER(0), SLOT_SRC(SRC_PLAY), AMIXER_UNITY);
+        xfi_amixer_set(&hw, SLOT_AMIXER(1), SLOT_SRC(SRC_PLAY2), AMIXER_UNITY);
+        a = b = 0;
+        for (t = 0; t < sizeof(tries) / sizeof(tries[0]); t++)
+        {
+            rec_mode = tries[t].mode;
+            Log("  7b try %lu: %s capture, input %s\n", t + 1,
+                rec_mode == REC_OSS ? "OSS two-SRC" : "Linux one-SRC",
+                tries[t].mix ? "via AMIXER" : "direct from play SRC");
+            if (tries[t].mix)
+                rec_map(SLOT_AMIXER(0), SLOT_AMIXER(1));
+            else
+                rec_map(SLOT_SRC(SRC_PLAY), SLOT_SRC(SRC_PLAY2));
+            if (!risky("7b: start capture SRC (card writes memory)"))
+                goto abort;
+            if (!rec_start(VA_ORDER))
+                break;
+            delay_ms(20);
+            rec_dump_running();
+            measure_ca(SRC_REC, rec_sa, 300, 10000, 192000, &st);
+            rec_dump_running();
+            rec_stop();
+            delay_ms(5);
+            log_ca("7b rec CA", &st, rec_sa);
+            a = page_count_not(PG_RECA, REC_PAT);
+            b = page_count_not(PG_RECB, REC_PAT);
+            Log("     changed longs: page A (PTE %u) %lu, page B (PTE %u) %lu\n",
+                VA_ORDER, a, VA_ORDER + 1, b);
+            if (!guards_ok("after 7b", -1))
+                break;
+            if (a || b)
+            {
+                f_rec_rate = st.rate;
+                f_rec_mode = tries[t].mode;
+                f_rec_how = tries[t].mix ? "via AMIXER" : "direct";
+                break;
+            }
+        }
+        rec_unmap();
+        if (f_rec_mode >= 0)
+            rec_mode = f_rec_mode;
     }
-    measure_ca(SRC_REC, rec_sa, 300, 10000, 192000, &st);
-    f_rec_rate = st.rate;
-    rec_stop();
-    delay_ms(5);
-    log_ca("7b rec CA", &st, rec_sa);
-    dump_src(SRC_REC);
-    a = page_count_not(PG_RECA, REC_PAT);
-    b = page_count_not(PG_RECB, REC_PAT);
-    Log("     changed longs: page A (PTE %u) %lu, page B (PTE %u) %lu\n",
-        VA_ORDER, a, VA_ORDER + 1, b);
     if (a && !b)
         f_pte_order = "normal (entry N used for page N)";
     else if (b && !a)
@@ -1475,11 +1583,9 @@ static BOOL stage7(void)
     else
         f_pte_order = "card did not write (no capture data)";
     Log("  PTE order: %s\n", f_pte_order);
-    ok7 = (a != 0) != (b != 0);
+    ok7 = (a != 0) != (b != 0) && !dma_broken;
     result("capture wrote into exactly one of the two pages", ok7);
-    if (!guards_ok("after 7b", -1))
-        ok7 = FALSE;
-    else if (a && b)
+    if (a && b && !dma_broken)
         dma_halt("capture wrote into both pages");
     stage_end(7, ok7 ? "OK" : "FAIL");
     return ok7 && !dma_broken;
@@ -1592,8 +1698,12 @@ static void stage9(void)
     ULONG sl, sr;
 
     stage_begin(9);
-    if (f_loop_mix)
+    /* Linux feeds the DAO from mixer outputs: use the amixers unless only
+     * the direct SRC route was proven by the loopback */
+    if (f_loop_mix || !(f_loop_s16 || f_loop_ossamop))
     {
+        xfi_amixer_set(&hw, SLOT_AMIXER(0), SLOT_SRC(SRC_PLAY), AMIXER_UNITY);
+        xfi_amixer_set(&hw, SLOT_AMIXER(1), SLOT_SRC(SRC_PLAY2), AMIXER_UNITY);
         sl = SLOT_AMIXER(0);
         sr = SLOT_AMIXER(1);
     }
@@ -1652,6 +1762,8 @@ static void summary(void)
     Log("  play / rec rate : %lu / %lu bytes/s (expect 192000), S32 play %lu "
         "(expect 384000)\n", f_play_rate, f_rec_rate, f_play32_rate);
     Log("  card writes     : %s\n", f_write_gate);
+    Log("  capture wiring  : %s %s\n", f_rec_mode < 0 ? "none wrote" :
+        f_rec_mode == REC_OSS ? "OSS two-SRC" : "Linux one-SRC", f_rec_how);
     Log("  PTE order       : %s\n", f_pte_order);
     Log("  DAC init        : %s\n", f_dac_ok ? "sent" : "no");
     Log("  loopback        : S16 direct %s, via amixer %s, S32 %s%s\n",
@@ -1742,19 +1854,19 @@ int main(void)
     if (level < 6 || check_abort())
         goto out;
     stage6();
-    if (level < 7 || check_abort() || !stage7())
+    if (level < 7 || check_abort())
         goto out;
-    if (level < 8 || check_abort())
+    if (stage7() && level >= 8 && !check_abort())
+        stage8();
+    if (level < 9 || check_abort() || aborted || log_lost)
         goto out;
-    stage8();
-    if (level < 9 || check_abort())
-        goto out;
+    /* the tone needs only a working playback fetch (7a), not capture */
     if (tone_on && !f_dac_ok)
         Log("\n=== [9] test tone === skipped: DAC init did not succeed\n");
-    else if (tone_on && !dma_broken && (f_loop_s16 || f_loop_mix || f_loop_ossamop))
+    else if (tone_on && !dma_broken && f_play_ok)
         stage9();
     else if (tone_on)
-        Log("\n=== [9] test tone === skipped: no working loopback route\n");
+        Log("\n=== [9] test tone === skipped: playback fetch did not work\n");
 
 out:
     check_abort();

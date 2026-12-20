@@ -12,7 +12,7 @@ COPT    := -Os -fomit-frame-pointer -fno-common
 TCFLAGS := $(CPU) $(COPT) $(WARN) $(INCS) -noixemul
 
 B := build
-VERSION ?= 0.2
+VERSION ?= 0.3
 
 TOOLS := $(B)/xfprobe
 
