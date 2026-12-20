@@ -1,0 +1,158 @@
+xfprobe 0.1 - Sound Blaster X-Fi (EMU20K1) probe for openpci
+args: LEVEL=9 DMA=AUTO NOIRQ=0 TONE=0 FORCE=0
+
+=== [0] environment ===
+  xfprobe 0.1 (19.12.2026)
+  exec.library 47.13, CPU 68040, FPU yes
+  free memory: chip 1993 KB, fast 124281 KB, largest fast 112189 KB
+  prometheus.library 4.8 present
+  EClock 709379 Hz, log file PROGDIR:xfprobe.log
+  RESULT [0] environment: OK
+
+=== [1] PCI ===
+  openpci.library 2.1
+  PCI devices (wildcard walk):
+   1002:68f9 devfn=$00 class=$030000 irq=255 BAR0=$60000000
+   10b5:8111 devfn=$10 class=$060400 irq=0 BAR0=$70100000
+   1102:0005 devfn=$18 class=$040100 irq=0 BAR0=$7fe02000
+  X-Fi 1102:0005 devfn=$18 class=$040100 irq=0
+  subsystem $00211102 -> SB046x (X-Fi XtremeMusic/Platinum/Fatal1ty)
+  BAR0 cpu=$7fe02000 size-field=$ffffffe3 cfg=$00002001
+  BAR1 cpu=$70200000 size-field=$ffe00000 cfg=$10200004
+  BAR3 cpu=$70400000 size-field=$ffe00000 cfg=$10400004
+  config space:
+   00: 00051102 02100003 04010000 00000000
+   10: 00002001 10200004 00000000 10400004
+   20: 00000000 00000000 00000000 00211102
+   30: 00000000 00000040 00000000 05040100
+   40: 06225001 00000000 00000000 00000000
+   50: 00800005 00000000 00000000 00000000
+   60: 00000000 00000000 00000000 00000000
+   70: 00000000 00000000 00000000 00000000
+   80: 00000000 00000000 00000000 00000000
+   90: 00000000 00000000 00000000 00000000
+   a0: 00000000 00000000 00000000 00000000
+   b0: 00000000 00000000 00000000 00000000
+   c0: 00000000 00000000 00000000 00008300
+   d0: 00008000 0000ffff 00000000 00000000
+   e0: 00570000 00000000 ffffffff 80800000
+   f0: 00000000 00000000 00000000 00000000
+  PCI_COMMAND was $0007, now $0003 (bus master off until stage 7)
+  latency=0 int line/pin=0/1
+     PCI_STATUS at start: $0210
+  card obtained (pci_obtain_card)                      OK
+  RESULT [1] PCI: OK
+
+=== [2] registers ===
+  I/O BAR at $7fe02000
+  .. about to: first register read through the I/O BAR
+  GCTL=00104000 PLLCTL=040c08a0 GPIO=0000bf00 GPIOCTL=00000000
+  ID0=00000002 ID1=01680023 ID2=00000000 ID3=0001f023
+  GIP=00000000 GIE=00000000 TIMR=00000000 WC=00000001
+  TRNCTL=00000000 PTPALX=00000000 I2SCTL=00000000 SRCMCTL=00000000
+  SRCENB0..3=ffffffff ffffffff ffffffff ffffffff SRCCTL0..2=00152ae2 0003ab15 001dc90f
+  pci-side 0xcc(lock)=00008300 0xec(i2c status)=80800000
+  index register: wrote 001c6024, read back 001c6024
+  pci_inl(index)=24601c00 (raw cross-check)
+  registers respond (not all ones)                     OK
+  safety stop: GIE, TIMR, SRC 0-7, SRCENB, TRNCTL cleared
+  RESULT [2] registers: OK
+
+=== [3] DMA memory ===
+  openpci             : openpci pci_allocdma_mem(MEM_PCI)
+     raw=$6f800000 size=20480 cpu=$6f800000 pci=$0f800000 rw-test: OK (0 bad)
+  prometheus.library  : prometheus Prm_AllocDMABuffer
+     raw=$6f800000 size=20480 cpu=$6f800000 pci=$0f800000 rw-test: OK (0 bad)
+  using openpci pci_allocdma_mem(MEM_PCI): cpu=$6f800000 pci=$0f800000 (5 pages)
+     page 0 cpu=$6f800000 -> pci $0f800000
+     page 1 cpu=$6f801000 -> pci $0f801000
+     page 2 cpu=$6f802000 -> pci $0f802000
+     page 3 cpu=$6f803000 -> pci $0f803000
+     page 4 cpu=$6f804000 -> pci $0f804000
+  DMA block is bus-contiguous                          OK
+  card memory writes: enabled (Prometheus DMA path, proven with CA0106)
+  RESULT [3] DMA memory: OK
+
+=== [4] chip init ===
+  .. about to: PLL init
+  PLL: 1 write(s), PLLCTL=1480a001
+  PLL set to the 48 kHz value                          OK
+  .. about to: auto-init (GCTL.EAI)
+  auto-init: 0 polls, GCTL=00104002
+  auto-init done (GCTL.AID)                            OK
+  ring enabled: GCTL=00104aa3 GPIOCTL=000001e6 GPIO=0000be00
+  .. about to: transport (page table) init, bus master still off
+  transport: PTPALX=0f800000 PTPAHX=00000000 TRNCTL=00000013 TRNIS=00200c01
+  PTPALX reads back the page table address             OK
+  DAIO: I2SCTL=94040405 SPOCTL=00000005 SPICTL=0a0a0a0a
+  WC 03b5d3f1 -> 04e2412f in 100145 us = 196602586 ticks/s (Linux assumes 48000)
+  wall clock running                                   OK
+  RESULT [4] chip init: OK
+
+=== [5] interrupts ===
+  .. about to: install PCI interrupt server (GIE=0)
+  pci_add_intserver                                    OK
+  GIP after clearing: 00000600
+  .. about to: forced interrupt (GIE=FI, GIP=FI)
+  5a: FI still pending after clearing; forced test not armed
+  .. about to: interval timer, 480 ticks, re-armed in the handler, 1 s
+  5b timer: 99 irqs in 1000163 us -> 47512 ticks/s; ours=99 foreign=29 bits=00000100 storm=0
+  interval timer interrupts (expect ~100/s at 48000 ticks/s) OK
+  server removed, GIP=00000600
+  RESULT [5] interrupts: PARTIAL
+
+=== [6] codecs ===
+  I2C unlock: 8c/0e sequence (0xcc=000083aa), status 0xec=80800000
+  I2C unlock                                           OK
+  .. about to: DAC reset and init over I2C (outputs muted)
+  DAC: init sequence sent; I2C max ready poll 84, timeouts 0, GPIO=0000be02
+  DAC init (no ack visible; unlock + ready only)       OK
+  ADC: line-in init sent; I2C max ready poll 84, timeouts 0, GPIO=0000bf02 ID0=00000002
+  ADC init                                             OK
+  SRCMCTL=00000001
+  RESULT [6] codecs: OK
+
+=== [7] page table / bus master ===
+  PTE[0..7] as stored: 0010800f 0010800f 0020800f 0020800f 0030800f 0040800f 0030800f 0030800f
+  before bus master: table mismatches 0, PTPALX=0f800000 PTPAHX=00000000 TRNCTL=00000013
+  .. about to: enable PCI bus mastering
+  PCI_COMMAND=$0007
+  .. about to: 7a: start playback SRC (card reads page table + play page)
+     SRC0 CTL=00010c4d CCR=00000008 CA=00002008 SA=00002000 LA=00003000 CF=00000000
+     SRC1 CTL=00000048 CCR=00000080 CA=00000080 SA=00000000 LA=00001000 CF=00000000
+  7a play CA: 192042 bytes/s over 497245 us, CA 00000000..00002ffc (window 00002000..00003200), 1/233 outside, 1 dropped, max gap 2242 us
+     SRC0 CTL=00010c4d CCR=00000018 CA=00002018 SA=00002000 LA=00003000 CF=00000000
+     SRC1 CTL=00000048 CCR=00000080 CA=00000080 SA=00000000 LA=00001000 CF=00000000
+     SRCENB0=00000003 GIP=00000600 TRNIS=00100c00
+  play SRC loops over its page at 48 kHz S16 stereo    FAIL
+     PCI_STATUS after 7a: $0210
+     PCI_STATUS after 7a (B): $0210
+  7b skipped: a write test is not safe without a working fetch
+  RESULT [7] page table / bus master: FAIL
+
+  cleanup: stopping SRCs, timer, transport
+
+=== SUMMARY ===
+  [0] environment                OK
+  [1] PCI                        OK
+  [2] registers                  OK
+  [3] DMA memory                 OK
+  [4] chip init                  OK
+  [5] interrupts                 PARTIAL
+  [6] codecs                     OK
+  [7] page table / bus master    FAIL
+  [8] digital loopback           not run
+  [9] test tone                  not run
+  model           : SB046x (X-Fi XtremeMusic/Platinum/Fatal1ty) (subsystem $00211102)
+  openpci         : 2.1
+  wall clock      : 196602586 ticks/s
+  interrupts      : forced -1, timer 47512 ticks/s
+  play / rec rate : 192042 / 0 bytes/s (expect 192000), S32 play 0 (expect 384000)
+  card writes     : enabled (Prometheus DMA path, proven with CA0106)
+  PTE order       : not tested
+  DAC init        : sent
+  loopback        : S16 direct no, via amixer no, S32 no
+  output route    : none
+  DMA             : clean
+  PROBLEMS FOUND (2 failed checks)
+  log file: PROGDIR:xfprobe.log - please send it back

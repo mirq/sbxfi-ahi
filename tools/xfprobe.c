@@ -41,8 +41,8 @@
 #include "xfi_regs.h"
 #include "xfi_hw.h"
 
-#define VERSION_STR "0.1"
-#define DATE_STR    "19.12.2026"
+#define VERSION_STR "0.2"
+#define DATE_STR    "20.12.2026"
 static const char vers[] __attribute__((used)) =
     "$VER: xfprobe " VERSION_STR " (" DATE_STR ")";
 
@@ -218,6 +218,7 @@ static ULONG f_wc_rate, f_timer_rate, f_play_rate, f_rec_rate, f_play32_rate;
 static const char *f_pte_order = "not tested";
 static const char *f_route = "none";
 static int f_fi = -1;
+static BOOL fi_sets, fi_toggle, fi_tested, fi_stale;
 static BOOL f_dac_ok, f_loop_s16, f_loop_mix, f_loop_s32, f_loop_ossamop;
 
 static void result(const char *what, BOOL ok)
@@ -775,6 +776,7 @@ static void dump_src(ULONG idx)
 struct CaStats
 {
     ULONG rate, lo, hi, outside, samples, dropped, max_gap_us, acc_us;
+    ULONG glitch, glitch_val;   /* bad single reads, corrected by a re-read */
 };
 
 #define MIN_ACC_US  100000UL    /* a rate needs >= 100 ms of samples */
@@ -798,6 +800,19 @@ static void measure_ca(ULONG idx, ULONG sa, ULONG ms, ULONG max_gap_us,
     {
         delay_ms(2);
         ca = xfi_src_ca(&hw, idx);
+        if (ca < sa || ca > lim)
+        {
+            /* Linux atc_pcm_playback_position knows "bad ca" reads (xfprobe
+             * 0.1 saw one CA=0 in 233 reads): re-read before judging */
+            ULONG ca2 = xfi_src_ca(&hw, idx);
+
+            if (ca2 >= sa && ca2 <= lim)
+            {
+                st->glitch++;
+                st->glitch_val = ca;
+                ca = ca2;
+            }
+        }
         t = now_ticks();
         gap = ticks_to_us(t - tp);
         tp = t;
@@ -837,6 +852,7 @@ static void measure_ca(ULONG idx, ULONG sa, ULONG ms, ULONG max_gap_us,
 static BOOL ca_ok(const struct CaStats *st, ULONG expect)
 {
     return st->outside == 0 && st->acc_us >= MIN_ACC_US &&
+           st->glitch * 20 <= st->samples &&
            st->rate > expect - expect / 10 && st->rate < expect + expect / 10;
 }
 
@@ -846,6 +862,9 @@ static void log_ca(const char *label, const struct CaStats *st, ULONG sa)
         "%lu/%lu outside, %lu dropped, max gap %lu us\n", label, st->rate,
         st->acc_us, st->lo, st->hi, sa, sa + XFI_PAGE + 0x200, st->outside,
         st->samples, st->dropped, st->max_gap_us);
+    if (st->glitch)
+        Log("     %lu bad CA read(s) corrected by re-read (last bad value %08lx)\n",
+            st->glitch, st->glitch_val);
 }
 
 /* ---------------------------------------------------------------------- */
@@ -1159,8 +1178,8 @@ static BOOL stage4(void)
     t1 = now_ticks();
     us = ticks_to_us(t1 - t0);
     f_wc_rate = us ? (ULONG)((unsigned long long)(wc1 - wc0) * 1000000ULL / us) : 0;
-    Log("  WC %08lx -> %08lx in %lu us = %lu ticks/s (Linux assumes 48000)\n",
-        wc0, wc1, us, f_wc_rate);
+    Log("  WC %08lx -> %08lx in %lu us = %lu ticks/s = %lu Hz x 4096\n",
+        wc0, wc1, us, f_wc_rate, f_wc_rate >> 12);
     result("wall clock running", wc0 != wc1);
     stage_end(4, ok ? "OK" : "PARTIAL");
     return TRUE;
@@ -1174,6 +1193,39 @@ static void stage5(void)
 
     stage_begin(5);
     hw.irq_limit = 3000;
+
+    /* 5a GIP write semantics, GIE=0 and no server: nothing can fire.
+     * xfprobe 0.1 saw GIP 0 -> 0x600 after writing ~0 (FI and PLL set). */
+    xfi_set_gie(&hw, 0);
+    {
+        ULONG g0, g1, g2, g3, g4;
+
+        g0 = xfi_rd(&hw, GIP);
+        xfi_wr(&hw, GIP, 0);
+        g1 = xfi_rd(&hw, GIP);
+        xfi_wr(&hw, GIP, FI_INT);
+        g2 = xfi_rd(&hw, GIP);
+        xfi_wr(&hw, GIP, FI_INT);
+        g3 = xfi_rd(&hw, GIP);
+        xfi_wr(&hw, GIP, 0);
+        g4 = xfi_rd(&hw, GIP);
+        Log("  5a GIP semantics (GIE=0): start %08lx, wr 0 -> %08lx, wr FI -> "
+            "%08lx, wr FI -> %08lx, wr 0 -> %08lx\n", g0, g1, g2, g3, g4);
+        fi_sets = (g2 & FI_INT) != 0;
+        fi_toggle = (g2 & FI_INT) && !(g3 & FI_INT);
+        Log("     FI: write 1 %s, second write 1 %s, write 0 %s; PLL bit "
+            "%s by writing 0\n",
+            fi_sets ? "sets it" : "does not set it",
+            !fi_sets ? "-" : fi_toggle ? "clears it (toggle)" : "keeps it",
+            !(g3 & FI_INT) ? "-" : !(g4 & FI_INT) ? "clears it" :
+            "has no effect",
+            !(g0 & PLL_INT) ? "(was clear)" :
+            (g1 & PLL_INT) ? "NOT cleared" : "cleared");
+        xfi_gip_clear(&hw);
+        Log("     after xfi_gip_clear: GIP=%08lx\n", xfi_rd(&hw, GIP));
+    }
+    log_checkpoint();
+
     if (!risky("install PCI interrupt server (GIE=0)"))
         return;
     if (!xfi_irq_add(&hw, probe_irq, NULL, "xfprobe"))
@@ -1184,39 +1236,42 @@ static void stage5(void)
     }
     result("pci_add_intserver", TRUE);
 
-    /* 5a forced interrupt: exactly one expected */
-    xfi_wr(&hw, GIP, 0xffffffffUL);
-    Log("  GIP after clearing: %08lx\n", xfi_rd(&hw, GIP));
+    /* 5b forced interrupt: only when FI can be set and is clear now */
     irq_fi = irq_it = irq_bits = 0;
     hw.irq_count = hw.irq_foreign = 0;
     hw.irq_storm = 0;
-    if (!risky("forced interrupt (GIE=FI, GIP=FI)"))
-        goto out;
-    if (xfi_rd(&hw, GIP) & FI_INT)
+    fi_stale = (xfi_rd(&hw, GIP) & FI_INT) != 0;
+    if (!fi_sets && !fi_stale)
     {
-        Log("  5a: FI still pending after clearing; forced test not armed\n");
-        ok_fi = FALSE;
-        fails++;
+        Log("  5b forced interrupt not tested (FI cannot be set)\n");
+        fi_tested = FALSE;
         goto timer;
     }
-    Disable();          /* enable and trigger together: no stale FI first */
+    /* If FI stays latched, enabling it alone must deliver exactly one
+     * interrupt (the handler masks GIE.FI): that still proves the path. */
+    if (!risky(fi_stale ? "interrupt from latched FI (GIE=FI only)" :
+                          "forced interrupt (GIE=FI, GIP=FI)"))
+        goto out;
+    fi_tested = TRUE;
+    Disable();          /* enable and trigger together */
     hw.gie = FI_INT;
     xfi_wr_nl(&hw, GIE, FI_INT);
-    xfi_wr_nl(&hw, GIP, FI_INT);
+    if (!fi_stale)
+        xfi_wr_nl(&hw, GIP, FI_INT);
     Enable();
     delay_ms(50);
     xfi_set_gie(&hw, 0);
     f_fi = (int)irq_fi;
-    Log("  5a forced: FI=%lu ours=%lu foreign=%lu bits=%08lx storm=%u GIP=%08lx\n",
-        irq_fi, hw.irq_count, hw.irq_foreign, irq_bits, hw.irq_storm,
-        xfi_rd(&hw, GIP));
+    Log("  5b %s: FI=%lu ours=%lu foreign=%lu bits=%08lx storm=%u GIP=%08lx\n",
+        fi_stale ? "latched FI" : "forced", irq_fi, hw.irq_count,
+        hw.irq_foreign, irq_bits, hw.irq_storm, xfi_rd(&hw, GIP));
     ok_fi = irq_fi == 1 && !hw.irq_storm;
     result("exactly one forced interrupt delivered", ok_fi);
     log_checkpoint();
 
 timer:
-    /* 5b interval timer, re-armed in the handler */
-    xfi_wr(&hw, GIP, 0xffffffffUL);
+    /* 5c interval timer, re-armed in the handler */
+    xfi_gip_clear(&hw);
     irq_fi = irq_it = irq_bits = 0;
     hw.irq_count = hw.irq_foreign = 0;
     hw.irq_storm = 0;
@@ -1233,7 +1288,7 @@ timer:
     us = ticks_to_us(t1 - t0);
     n = irq_it;
     f_timer_rate = us ? (ULONG)((unsigned long long)n * irq_ticks * 1000000ULL / us) : 0;
-    Log("  5b timer: %lu irqs in %lu us -> %lu ticks/s; ours=%lu foreign=%lu "
+    Log("  5c timer: %lu irqs in %lu us -> %lu ticks/s; ours=%lu foreign=%lu "
         "bits=%08lx storm=%u\n", n, us, f_timer_rate, hw.irq_count,
         hw.irq_foreign, irq_bits, hw.irq_storm);
     ok_it = n >= 20 && !hw.irq_storm;
@@ -1245,7 +1300,8 @@ out:
     if (aborted || log_lost)
         stage_end(5, "ABORTED");
     else
-        stage_end(5, (ok_fi && ok_it) ? "OK" : (ok_fi || ok_it) ? "PARTIAL" : "FAIL");
+        stage_end(5, ok_it && (ok_fi || !fi_tested) ? "OK" :
+                     (ok_fi || ok_it) ? "PARTIAL" : "FAIL");
 }
 
 static void stage6(void)
@@ -1587,8 +1643,12 @@ static void summary(void)
             stage_res[i] ? stage_res[i] : "not run");
     Log("  model           : %s (subsystem $%08lx)\n", xfi_model_name(hw.model), hw.subsys);
     Log("  openpci         : %u.%u\n", hw.libver, hw.librev);
-    Log("  wall clock      : %lu ticks/s\n", f_wc_rate);
-    Log("  interrupts      : forced %d, timer %lu ticks/s\n", f_fi, f_timer_rate);
+    Log("  wall clock      : %lu ticks/s (%lu Hz x 4096)\n", f_wc_rate,
+        f_wc_rate >> 12);
+    Log("  interrupts      : FI %s %d (FI write-1 %s%s), timer %lu ticks/s\n",
+        !fi_tested ? "not tested" : fi_stale ? "latched, delivered" :
+        "forced, delivered", f_fi, fi_sets ? "sets" : "no effect",
+        fi_toggle ? ", toggles" : "", f_timer_rate);
     Log("  play / rec rate : %lu / %lu bytes/s (expect 192000), S32 play %lu "
         "(expect 384000)\n", f_play_rate, f_rec_rate, f_play32_rate);
     Log("  card writes     : %s\n", f_write_gate);

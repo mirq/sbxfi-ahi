@@ -47,6 +47,25 @@ __asm__(
 
 extern void xfi_irq_stub(void);
 
+/* GIP: the source bits are write-1-to-clear, but the probe found that
+ * writing 1 to FI (bit 9) and PLL (bit 10) SETS them (stage 5, xfprobe
+ * 0.1: GIP 0 -> 0x600 after writing ~0).  So never write ~0: acknowledge
+ * the pending source bits and write 0 at FI/PLL. */
+void xfi_gip_clear_nl(struct XfiHw *hw)
+{
+    ULONG g = xfi_rd_nl(hw, GIP);
+
+    if (g != 0xffffffffUL)
+        xfi_wr_nl(hw, GIP, g & ~(FI_INT | PLL_INT));
+}
+
+void xfi_gip_clear(struct XfiHw *hw)
+{
+    Disable();
+    xfi_gip_clear_nl(hw);
+    Enable();
+}
+
 ULONG xfi_irq_entry(struct XfiHw *hw)
 {
     ULONG gip = xfi_rd_nl(hw, GIP);
@@ -68,14 +87,14 @@ ULONG xfi_irq_entry(struct XfiHw *hw)
     }
     if (hw->irq_func)
         hw->irq_func(hw, gip);
-    xfi_wr_nl(hw, GIP, gip);
+    xfi_wr_nl(hw, GIP, gip & ~(FI_INT | PLL_INT));
     if (hw->irq_limit && hw->irq_count > hw->irq_limit)
     {
         /* storm guard: silence the card completely */
         hw->gie = 0;
         xfi_wr_nl(hw, GIE, 0);
         xfi_wr_nl(hw, TIMR, 0);
-        xfi_wr_nl(hw, GIP, 0xffffffffUL);
+        xfi_gip_clear_nl(hw);
         hw->irq_storm = 1;
     }
     return 1;
@@ -424,7 +443,7 @@ BOOL xfi_irq_add(struct XfiHw *hw, XfiIrqFunc func, APTR data, const char *name)
     hw->irq_data = data;
     xfi_set_gie(hw, 0);
     xfi_wr(hw, TIMR, 0);
-    xfi_wr(hw, GIP, 0xffffffffUL);
+    xfi_gip_clear(hw);
 
     hw->irq.is_Node.ln_Type = NT_INTERRUPT;
     hw->irq.is_Node.ln_Pri = 0;
@@ -443,7 +462,7 @@ void xfi_irq_rem(struct XfiHw *hw)
         return;
     xfi_set_gie(hw, 0);
     xfi_wr(hw, TIMR, 0);
-    xfi_wr(hw, GIP, 0xffffffffUL);
+    xfi_gip_clear(hw);
     pci_rem_intserver(&hw->irq, hw->dev);
     hw->irq_added = 0;
     hw->irq_func = NULL;
@@ -852,5 +871,5 @@ void xfi_quiesce(struct XfiHw *hw)
     xfi_src_disable_all(hw);
     xfi_delay(hw, 5);
     xfi_wr(hw, TRNCTL, 0);
-    xfi_wr(hw, GIP, 0xffffffffUL);
+    xfi_gip_clear(hw);
 }

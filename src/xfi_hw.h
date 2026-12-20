@@ -104,6 +104,9 @@ const char *xfi_dma_kind_name(UBYTE kind);
 BOOL        xfi_irq_add(struct XfiHw *hw, XfiIrqFunc func, APTR data, const char *name);
 void        xfi_irq_rem(struct XfiHw *hw);
 void        xfi_set_gie(struct XfiHw *hw, ULONG gie);
+/* Acknowledge pending GIP bits without writing 1 to FI/PLL (those set). */
+void        xfi_gip_clear(struct XfiHw *hw);
+void        xfi_gip_clear_nl(struct XfiHw *hw);
 
 /* ---- Register access ---- */
 #define XFI_INLINE static inline __attribute__((always_inline))
